@@ -20,6 +20,16 @@ def call(Map config = [:]) {
 
     def image = "${registry}/${repository}:${tag}"
 
+    /*
+     * The shared library is normally called after the application repository
+     * has already been checked out on the current Jenkins agent.
+     *
+     * The podTemplate below creates a NEW Kubernetes pod with its own
+     * workspace, so we stash the checked-out source before provisioning
+     * that pod and restore it inside the BuildKit agent.
+     */
+    def stashName = "buildkit-source-${env.BUILD_TAG ?: env.BUILD_NUMBER ?: 'test'}"
+
     echo "BuildKit publish started"
     echo "Repository: ${repository}"
     echo "Tag: ${tag}"
@@ -27,6 +37,32 @@ def call(Map config = [:]) {
     echo "Dockerfile: ${dockerfile}"
     echo "Context: ${context}"
     echo "BuildKit: ${buildkitHost}"
+
+    stage('Stash Build Context') {
+        sh '''
+            set -e
+
+            echo "Current Jenkins workspace:"
+            pwd
+
+            echo "Source files:"
+            ls -la
+
+            test -f Dockerfile || {
+                echo "Dockerfile not found in the original Jenkins workspace"
+                exit 1
+            }
+        '''
+
+        stash(
+            name: stashName,
+            includes: '**/*',
+            useDefaultExcludes: true,
+            allowEmpty: false
+        )
+
+        echo "Application source stashed as: ${stashName}"
+    }
 
     podTemplate(
         serviceAccount: 'buildkit',
@@ -52,19 +88,44 @@ def call(Map config = [:]) {
 
             try {
 
+                stage('Restore Build Context') {
+                    deleteDir()
+
+                    unstash stashName
+
+                    sh '''
+                        set -e
+
+                        echo "Restored workspace:"
+                        pwd
+
+                        echo "Workspace contents:"
+                        ls -la
+
+                        echo "Checking Dockerfile:"
+                        test -f Dockerfile
+
+                        ls -lh Dockerfile
+
+                        echo "Build context restored successfully"
+                    '''
+                }
+
                 stage('Verify IRSA') {
                     container('aws') {
                         sh '''
-                            set -eu
+                            set -e
 
                             echo "AWS identity:"
                             aws sts get-caller-identity
 
                             echo "Testing ECR authorization:"
 
+                            set +x
                             aws ecr get-login-password \
                                 --region ap-south-1 \
                                 > /tmp/ecr-token
+                            set -e
 
                             test -s /tmp/ecr-token
 
@@ -76,7 +137,8 @@ def call(Map config = [:]) {
                 stage('Create Docker Auth') {
                     container('aws') {
                         sh '''
-                            set -eu
+                            set +x
+                            set -e
 
                             mkdir -p "$WORKSPACE/.docker"
 
@@ -109,71 +171,18 @@ EOF
                 stage('Verify Shared Workspace') {
                     container('buildctl') {
                         sh '''
-                            set -eu
+                            set -e
 
                             echo "WORKSPACE=$WORKSPACE"
 
-                            echo "Checking Docker config..."
+                            test -f "$WORKSPACE/Dockerfile"
+                            test -f "$WORKSPACE/.docker/config.json"
 
-                            if [ -f "$WORKSPACE/.docker/config.json" ]; then
-                                echo "Docker config FOUND"
-                                ls -l "$WORKSPACE/.docker/config.json"
-                            else
-                                echo "Docker config NOT FOUND"
-                            fi
-                        '''
-                    }
-                }
+                            echo "Dockerfile FOUND"
+                            echo "Docker authentication config FOUND"
 
-                stage('Verify Build Context') {
-                    container('buildctl') {
-                        sh '''
-                            set -eu
-
-                            echo "========================================"
-                            echo "Build Context Verification"
-                            echo "========================================"
-
-                            echo "WORKSPACE:"
-                            echo "$WORKSPACE"
-
-                            echo ""
-                            echo "Current directory:"
-                            pwd
-
-                            echo ""
                             echo "Workspace contents:"
                             ls -la "$WORKSPACE"
-
-                            echo ""
-                            echo "Dockerfile check:"
-
-                            if [ -f "$WORKSPACE/Dockerfile" ]; then
-                                echo "Dockerfile FOUND"
-                                echo ""
-                                echo "Dockerfile details:"
-                                ls -lh "$WORKSPACE/Dockerfile"
-                            else
-                                echo "Dockerfile NOT FOUND"
-                            fi
-
-                            echo ""
-                            echo "Docker config check:"
-
-                            if [ -f "$WORKSPACE/.docker/config.json" ]; then
-                                echo "Docker config FOUND"
-                            else
-                                echo "Docker config NOT FOUND"
-                            fi
-
-                            echo ""
-                            echo "Files in workspace:"
-                            find "$WORKSPACE" -maxdepth 2 -type f -print | sort || true
-
-                            echo ""
-                            echo "========================================"
-                            echo "Build Context Verification Complete"
-                            echo "========================================"
                         '''
                     }
                 }
@@ -184,7 +193,7 @@ EOF
                             "DOCKER_CONFIG=${env.WORKSPACE}/.docker"
                         ]) {
                             sh """
-                                set -eu
+                                set -e
 
                                 echo "BuildKit host: ${buildkitHost}"
                                 echo "DOCKER_CONFIG: \$DOCKER_CONFIG"
@@ -203,20 +212,21 @@ EOF
                             "DOCKER_CONFIG=${env.WORKSPACE}/.docker"
                         ]) {
                             sh """
-                                set -eu
+                                set -e
 
                                 echo "DOCKER_CONFIG: \$DOCKER_CONFIG"
                                 echo "Building and pushing:"
                                 echo "${image}"
 
                                 test -s "\$DOCKER_CONFIG/config.json"
+                                test -f "${dockerfile}"
 
                                 buildctl \\
                                     --addr ${buildkitHost} \\
                                     build \\
                                     --frontend dockerfile.v0 \\
                                     --local context=${context} \\
-                                    --local dockerfile=. \\
+                                    --local dockerfile=${context} \\
                                     --output type=image,name=${image},push=true
                             """
                         }
