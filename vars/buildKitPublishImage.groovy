@@ -2,54 +2,63 @@
 
 def call(Map config = [:]) {
 
-    def repository = config.repository ?: env.ECR_REPO_NAME
-    def tag = config.tag ?: env.DOCKER_TAG
-    def dockerfile = config.dockerfile ?: 'Dockerfile'
-    def context = config.context ?: '.'
     def region = config.region ?: 'ap-south-1'
     def registry = config.registry ?: '762090442213.dkr.ecr.ap-south-1.amazonaws.com'
     def buildkitHost = config.buildkitHost ?: 'tcp://buildkit.jenkins.svc.cluster.local:1234'
 
-    if (!repository) {
-        error("ECR repository is not defined")
+    def context = config.context ?: '.'
+    def images = config.images ?: []
+
+    if (!images) {
+        error("At least one BuildKit image definition is required")
     }
 
-    if (!tag) {
-        error("Docker image tag is not defined")
-    }
-
-    def image = "${registry}/${repository}:${tag}"
-
-    /*
-     * The shared library is normally called after the application repository
-     * has already been checked out on the current Jenkins agent.
-     *
-     * The podTemplate below creates a NEW Kubernetes pod with its own
-     * workspace, so we stash the checked-out source before provisioning
-     * that pod and restore it inside the BuildKit agent.
-     */
     def stashName = "buildkit-source-${env.BUILD_TAG ?: env.BUILD_NUMBER ?: 'test'}"
 
-    echo "BuildKit publish started"
-    echo "Repository: ${repository}"
-    echo "Tag: ${tag}"
-    echo "Image: ${image}"
-    echo "Dockerfile: ${dockerfile}"
+    echo "BuildKit multi-image publish started"
     echo "Context: ${context}"
     echo "BuildKit: ${buildkitHost}"
+    echo "Images requested: ${images.size()}"
 
+    images.eachWithIndex { imageConfig, index ->
+
+        if (!imageConfig.dockerfile) {
+            error("Image ${index + 1}: dockerfile is required")
+        }
+
+        if (!imageConfig.image) {
+            error("Image ${index + 1}: image is required")
+        }
+
+        echo "Image ${index + 1}"
+        echo "  Dockerfile: ${imageConfig.dockerfile}"
+        echo "  Image: ${imageConfig.image}"
+        echo "  Platform: ${imageConfig.platform ?: 'linux/amd64'}"
+    }
+
+    /*
+     * The application repository is checked out on the original Jenkins
+     * agent. The BuildKit pod gets a different temporary workspace, so
+     * transfer the source explicitly.
+     */
     stage('Stash Build Context') {
+
         sh '''
             set -e
 
-            echo "Current Jenkins workspace:"
+            echo "Original Jenkins workspace:"
             pwd
 
-            echo "Source files:"
+            echo "Workspace contents:"
             ls -la
 
-            test -f Dockerfile || {
-                echo "Dockerfile not found in the original Jenkins workspace"
+            test -f Dockerfile.app || {
+                echo "Dockerfile.app not found in original workspace"
+                exit 1
+            }
+
+            test -f Dockerfile.nginx || {
+                echo "Dockerfile.nginx not found in original workspace"
                 exit 1
             }
         '''
@@ -89,6 +98,7 @@ def call(Map config = [:]) {
             try {
 
                 stage('Restore Build Context') {
+
                     deleteDir()
 
                     unstash stashName
@@ -102,17 +112,17 @@ def call(Map config = [:]) {
                         echo "Workspace contents:"
                         ls -la
 
-                        echo "Checking Dockerfile:"
-                        test -f Dockerfile
+                        test -f Dockerfile.app
+                        test -f Dockerfile.nginx
 
-                        ls -lh Dockerfile
-
-                        echo "Build context restored successfully"
+                        echo "Required Dockerfiles found"
                     '''
                 }
 
                 stage('Verify IRSA') {
+
                     container('aws') {
+
                         sh '''
                             set -e
 
@@ -135,7 +145,9 @@ def call(Map config = [:]) {
                 }
 
                 stage('Create Docker Auth') {
+
                     container('aws') {
+
                         sh '''
                             set +x
                             set -e
@@ -169,16 +181,18 @@ EOF
                 }
 
                 stage('Verify Shared Workspace') {
+
                     container('buildctl') {
+
                         sh '''
                             set -e
 
-                            echo "WORKSPACE=$WORKSPACE"
-
-                            test -f "$WORKSPACE/Dockerfile"
+                            test -f "$WORKSPACE/Dockerfile.app"
+                            test -f "$WORKSPACE/Dockerfile.nginx"
                             test -f "$WORKSPACE/.docker/config.json"
 
-                            echo "Dockerfile FOUND"
+                            echo "Dockerfile.app FOUND"
+                            echo "Dockerfile.nginx FOUND"
                             echo "Docker authentication config FOUND"
 
                             echo "Workspace contents:"
@@ -188,57 +202,80 @@ EOF
                 }
 
                 stage('Verify BuildKit') {
+
                     container('buildctl') {
-                        withEnv([
-                            "DOCKER_CONFIG=${env.WORKSPACE}/.docker"
-                        ]) {
-                            sh """
-                                set -e
 
-                                echo "BuildKit host: ${buildkitHost}"
-                                echo "DOCKER_CONFIG: \$DOCKER_CONFIG"
+                        sh """
+                            set -e
 
-                                buildctl \\
-                                    --addr ${buildkitHost} \\
-                                    debug workers
-                            """
+                            echo "BuildKit host: ${buildkitHost}"
+
+                            buildctl \\
+                                --addr ${buildkitHost} \\
+                                debug workers
+                        """
+                    }
+                }
+
+                images.eachWithIndex { imageConfig, index ->
+
+                    def dockerfile = imageConfig.dockerfile
+                    def image = imageConfig.image
+                    def platform = imageConfig.platform ?: 'linux/amd64'
+                    def buildArgs = imageConfig.buildArgs ?: [:]
+
+                    stage("Build and Push ${index + 1}: ${dockerfile}") {
+
+                        container('buildctl') {
+
+                            def buildArgFlags = ''
+
+                            buildArgs.each { key, value ->
+                                buildArgFlags += " --opt build-arg:${key}=${value}"
+                            }
+
+                            withEnv([
+                                "DOCKER_CONFIG=${env.WORKSPACE}/.docker"
+                            ]) {
+
+                                sh """
+                                    set -e
+
+                                    echo "========================================"
+                                    echo "BuildKit Image ${index + 1}"
+                                    echo "========================================"
+                                    echo "Dockerfile: ${dockerfile}"
+                                    echo "Context: ${context}"
+                                    echo "Platform: ${platform}"
+                                    echo "Image: ${image}"
+
+                                    test -s "\$DOCKER_CONFIG/config.json"
+                                    test -f "${context}/${dockerfile}"
+
+                                    buildctl \\
+                                        --addr ${buildkitHost} \\
+                                        build \\
+                                        --frontend dockerfile.v0 \\
+                                        --local context=${context} \\
+                                        --local dockerfile=${context} \\
+                                        --opt filename=${dockerfile} \\
+                                        --opt platform=${platform} \\
+                                        ${buildArgFlags} \\
+                                        --output type=image,name=${image},push=true
+                                """
+                            }
                         }
                     }
                 }
 
-                stage('Build and Push') {
-                    container('buildctl') {
-                        withEnv([
-                            "DOCKER_CONFIG=${env.WORKSPACE}/.docker"
-                        ]) {
-                            sh """
-                                set -e
-
-                                echo "DOCKER_CONFIG: \$DOCKER_CONFIG"
-                                echo "Building and pushing:"
-                                echo "${image}"
-
-                                test -s "\$DOCKER_CONFIG/config.json"
-                                test -f "${dockerfile}"
-
-                                buildctl \\
-                                    --addr ${buildkitHost} \\
-                                    build \\
-                                    --frontend dockerfile.v0 \\
-                                    --local context=${context} \\
-                                    --local dockerfile=${context} \\
-                                    --output type=image,name=${image},push=true
-                            """
-                        }
-                    }
-                }
-
-                echo "BuildKit publish completed successfully: ${image}"
+                echo "BuildKit multi-image publish completed successfully"
 
             } finally {
 
                 stage('Cleanup ECR Credentials') {
+
                     container('aws') {
+
                         sh '''
                             set +x
 
@@ -252,6 +289,8 @@ EOF
             }
         }
     }
+
+    echo "BuildKit multi-image publish completed"
 }
 
 return this
