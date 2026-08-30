@@ -4,7 +4,7 @@ def call(Map config = [:]) {
 
     def namespace = config.namespace ?: 'buildkit-test'
     def deployment = config.deployment ?: 'buildkit-test'
-    def container = config.container ?: 'app'
+    def containerName = config.container ?: 'app'
     def image = config.image
 
     if (!image) {
@@ -16,7 +16,7 @@ def call(Map config = [:]) {
     echo "========================================"
     echo "Namespace: ${namespace}"
     echo "Deployment: ${deployment}"
-    echo "Container: ${container}"
+    echo "Container: ${containerName}"
     echo "Image: ${image}"
 
     podTemplate(
@@ -49,7 +49,7 @@ def call(Map config = [:]) {
 
                             echo "Updating deployment image..."
                             kubectl -n ${namespace} set image deployment/${deployment} \
-                                ${container}=${image}
+                                ${containerName}=${image}
 
                             echo "Waiting for rollout..."
                             kubectl -n ${namespace} rollout status \
@@ -77,4 +77,3 @@ def call(Map config = [:]) {
 }
 
 return this
-
